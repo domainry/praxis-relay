@@ -1,0 +1,9 @@
+FROM debian:bookworm-slim
+RUN apt-get update \
+    && apt-get install --yes --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+RUN useradd --uid 10002 --create-home --shell /usr/sbin/nologin domainry-relay
+COPY target/release/domainry-code-relay /usr/local/bin/domainry-code-relay
+USER 10002:10002
+EXPOSE 31910
+ENTRYPOINT ["/usr/local/bin/domainry-code-relay"]
