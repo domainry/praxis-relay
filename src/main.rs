@@ -4,8 +4,8 @@ use anyhow::{Context, Result};
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use base64::Engine;
@@ -71,11 +71,6 @@ impl Drop for HttpCancelGuard {
     }
 }
 
-#[derive(Deserialize)]
-struct TicketQuery {
-    ticket: String,
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt().with_target(false).init();
@@ -115,10 +110,13 @@ async fn health() -> &'static str {
 async fn node_tunnel(
     State(state): State<AppState>,
     Path(node_id): Path<String>,
-    Query(query): Query<TicketQuery>,
+    headers: HeaderMap,
     websocket: WebSocketUpgrade,
 ) -> Result<Response, (StatusCode, String)> {
-    let claims = state.tickets.verify(&query.ticket).map_err(unauthorized)?;
+    let claims = state
+        .tickets
+        .verify(bearer_ticket(&headers)?)
+        .map_err(unauthorized)?;
     if claims.audience != RelayAudience::Node || claims.node_id.0 != node_id {
         return Err(unauthorized("Relay Node ticket scope does not match path"));
     }
@@ -263,10 +261,16 @@ fn sink_ping_not_available(_payload: Bytes) {}
 async fn proxy_http(
     State(state): State<AppState>,
     Path((workspace_id, node_id, runtime_id)): Path<(String, String, String)>,
-    Query(query): Query<TicketQuery>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, (StatusCode, String)> {
-    authorize_client(&state, &query.ticket, &workspace_id, &node_id, &runtime_id)?;
+    authorize_client(
+        &state,
+        bearer_ticket(&headers)?,
+        &workspace_id,
+        &node_id,
+        &runtime_id,
+    )?;
     let node = node(&state, &node_id).await?;
     let request_id = uuid::Uuid::now_v7().to_string();
     let (sender, mut receiver) = mpsc::channel(64);
@@ -370,6 +374,15 @@ fn authorize_client(
         ));
     }
     Ok(())
+}
+
+fn bearer_ticket(headers: &HeaderMap) -> Result<&str, (StatusCode, String)> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .filter(|ticket| !ticket.is_empty())
+        .ok_or_else(|| unauthorized("Relay Bearer ticket is required"))
 }
 
 async fn node(state: &AppState, node_id: &str) -> Result<NodeConnection, (StatusCode, String)> {
