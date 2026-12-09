@@ -15,7 +15,7 @@ clap = { version = "4", features = ["derive"] }
 ed25519-dalek = "3"
 futures-util = "0.3"
 libc = "0.2"
-praxis-protocol = { git = "https://github.com/domainry/praxis-protocol", version = "4.0.0", rev = "4e7da4ff83f8e1e210058668f8e38f038fe1d647" }
+praxis-protocol = { git = "https://github.com/domainry/praxis-protocol", version = "9.0.1", rev = "9f02ae9" }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.10"
