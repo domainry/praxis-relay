@@ -1,25 +1,25 @@
 [package]
-name = "domainry-code-relay"
+name = "praxis-relay"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 license = "Apache-2.0"
-description = "Opaque encrypted Relay for Domainry coding Runtime HTTP and SSE traffic"
-repository = "https://github.com/domainry/domainry-code-relay"
+description = "Opaque encrypted Relay for Praxis coding Runtime HTTP and SSE traffic"
+repository = "https://github.com/domainry/praxis-relay"
 
 [dependencies]
 anyhow = "1"
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
-domainry-code-protocol = { version = "2.7.0", git = "https://github.com/domainry/domainry-code-protocol.git", tag = "v2.7.0" }
+ed25519-dalek = "3"
 futures-util = "0.3"
-hmac = "0.12"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+libc = "0.2"
+praxis-protocol = { git = "https://github.com/domainry/praxis-protocol", version = "4.0.0", rev = "4e7da4ff83f8e1e210058668f8e38f038fe1d647" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 sha2 = "0.10"
 tokio = { version = "1", features = ["full"] }
-tower-http = { version = "0.6", features = ["cors"] }
 tracing = "0.1"
 tracing-subscriber = "0.3"
 uuid = { version = "=1.26.1", features = ["v7"] }
