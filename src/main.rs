@@ -1,34 +1,41 @@
+mod http_utils;
+mod monitoring;
+mod monitoring_http;
 mod proof;
+mod proxy;
 mod secure_file;
+mod state;
+#[cfg(test)]
+mod tests;
 mod ticket;
+mod tunnel;
 
 use anyhow::Result;
 use axum::Router;
-use axum::body::{Body, Bytes};
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{DefaultBodyLimit, OriginalUri, Path, State};
-use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, header};
-use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Response};
+use axum::extract::DefaultBodyLimit;
+use axum::middleware;
 use axum::routing::{get, post};
-use base64::Engine;
 use clap::Parser;
-use futures_util::{SinkExt, StreamExt};
-use praxis_protocol::{RelayHttpStreamFrame, RelayTunnelMessage};
-use std::collections::HashMap;
-use std::net::SocketAddr;
-use std::path::PathBuf;
+use state::{
+    AppState, MAX_MONITORING_TOKEN_BYTES, MAX_RELAY_BODY_BYTES, MonitoringTokenDigest,
+    normalize_public_origin,
+};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc};
 
-use ticket::{ConnectionTicketClaims, TicketPurpose};
+const HEALTHCHECK_TIMEOUT: Duration = Duration::from_secs(2);
+const HEALTHCHECK_MAX_PATH_BYTES: usize = 256;
+const HEALTHCHECK_MAX_STATUS_LINE_BYTES: usize = 512;
+const PREPARE_FILE_MAX_BYTES: u64 = 1 << 20;
 
-const MAX_RELAY_BODY_BYTES: usize = 16 * 1024 * 1024;
-const MAX_CONCURRENT_REQUESTS: usize = 1024;
-const MAX_IN_FLIGHT_BODY_BYTES: usize = 64 * 1024 * 1024;
-const MAX_RECENT_NODE_TICKETS: usize = 65_536;
-const MAX_RECENT_CONNECTION_PROOFS: usize = 131_072;
+enum UtilityCommand {
+    Healthcheck(Option<String>),
+    PrepareFile(Option<(PathBuf, PathBuf, String)>),
+}
 
 #[derive(Debug, Parser)]
 #[command(name = "praxis-relay")]
@@ -47,82 +54,28 @@ struct Args {
 
     #[arg(long, default_value = "service:praxis-control")]
     ticket_authorized_party: String,
+
+    #[arg(long)]
+    monitoring_token_file: PathBuf,
 }
 
-#[derive(Clone)]
-struct AppState {
-    tickets: ticket::TicketVerifier,
-    nodes: Arc<Mutex<HashMap<RouteScope, NodeConnection>>>,
-    requests: Arc<Mutex<HashMap<String, PendingRequest>>>,
-    consumed_node_tickets: Arc<Mutex<HashMap<String, i64>>>,
-    consumed_connection_proofs: Arc<Mutex<HashMap<String, i64>>>,
-    public_origin: Arc<str>,
-    request_slots: Arc<Semaphore>,
-    body_slots: Arc<Semaphore>,
-}
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct RouteScope {
-    tenant_id: String,
-    user_id: String,
-    node_id: String,
-    runtime_id: String,
-    route_id: String,
-    authorization_revision: String,
-}
-
-impl From<&ConnectionTicketClaims> for RouteScope {
-    fn from(claims: &ConnectionTicketClaims) -> Self {
-        Self {
-            tenant_id: claims.tenant_id.clone(),
-            user_id: claims.user_id.clone(),
-            node_id: claims.node_id.clone(),
-            runtime_id: claims.runtime_id.clone(),
-            route_id: claims.route_id.clone(),
-            authorization_revision: claims.authorization_revision.clone(),
-        }
+fn main() -> Result<()> {
+    if let Some(command) = utility_command(std::env::args().skip(1)) {
+        let ok = match command {
+            UtilityCommand::Healthcheck(url) => url.as_deref().is_some_and(run_healthcheck),
+            UtilityCommand::PrepareFile(args) => args
+                .as_ref()
+                .is_some_and(|(src, dst, mode)| run_prepare_file(src, dst, mode)),
+        };
+        std::process::exit(if ok { 0 } else { 1 });
     }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(run_server())
 }
 
-#[derive(Clone)]
-struct NodeConnection {
-    route: RouteScope,
-    generation: String,
-    sender: mpsc::Sender<RelayTunnelMessage>,
-}
-
-struct PendingRequest {
-    route: RouteScope,
-    generation: String,
-    sender: mpsc::Sender<RelayHttpStreamFrame>,
-}
-
-struct HttpCancelGuard {
-    request_id: String,
-    node: NodeConnection,
-    _permit: OwnedSemaphorePermit,
-    _body_permit: OwnedSemaphorePermit,
-    armed: bool,
-}
-
-struct HttpResponseStream {
-    first: Option<RelayHttpStreamFrame>,
-    receiver: mpsc::Receiver<RelayHttpStreamFrame>,
-    cancel: HttpCancelGuard,
-}
-
-impl Drop for HttpCancelGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = self.node.sender.try_send(RelayTunnelMessage::HttpCancel {
-                request_id: self.request_id.clone(),
-            });
-        }
-    }
-}
-
-#[tokio::main]
-async fn main() -> Result<()> {
+async fn run_server() -> Result<()> {
     tracing_subscriber::fmt().with_target(false).init();
     let args = Args::parse();
     let tickets = ticket::TicketVerifier::load(
@@ -130,662 +83,338 @@ async fn main() -> Result<()> {
         args.identity_issuer,
         args.ticket_authorized_party,
     )?;
+    let monitoring_token = secure_file::read_stable_private_string(
+        &args.monitoring_token_file,
+        MAX_MONITORING_TOKEN_BYTES,
+    )?;
+    let monitoring_token = MonitoringTokenDigest::parse(monitoring_token.as_str())?;
     let public_origin = normalize_public_origin(args.public_origin)?;
-    spawn_trust_bundle_reload(tickets.clone());
-    let state = AppState {
-        tickets,
-        nodes: Arc::default(),
-        requests: Arc::default(),
-        consumed_node_tickets: Arc::default(),
-        consumed_connection_proofs: Arc::default(),
-        public_origin: public_origin.into(),
-        request_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
-        body_slots: Arc::new(Semaphore::new(MAX_IN_FLIGHT_BODY_BYTES)),
-    };
+    let monitoring = Arc::new(monitoring::RelayMonitoring::new());
+    monitoring.record_identity_trust(true);
+    spawn_trust_bundle_reload(tickets.clone(), monitoring.clone());
+    let state = AppState::new(tickets, public_origin, monitoring, monitoring_token);
     let app = Router::new()
         .route("/health", get(health))
         .route(
             "/v1/nodes/{node_id}/runtimes/{runtime_id}/routes/{route_id}/tunnel",
-            get(node_tunnel),
+            get(tunnel::node_tunnel),
         )
         .route(
             "/v1/routes/{route_id}/nodes/{node_id}/runtimes/{runtime_id}",
-            post(proxy_http),
+            post(proxy::proxy_http),
+        )
+        .route(
+            monitoring::METRICS_PATH,
+            get(monitoring_http::monitoring_metrics),
+        )
+        .route(
+            monitoring::DESCRIPTOR_PATH,
+            get(monitoring_http::monitoring_descriptor),
+        )
+        .route(
+            monitoring::SNAPSHOT_PATH,
+            get(monitoring_http::monitoring_snapshot),
         )
         .layer(DefaultBodyLimit::max(MAX_RELAY_BODY_BYTES))
-        .layer(middleware::from_fn(security_headers))
+        .layer(middleware::from_fn(http_utils::security_headers))
         .with_state(state);
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
     tracing::info!(address = %args.listen, "Praxis Relay started");
-    axum::serve(listener, app).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }
 
-fn spawn_trust_bundle_reload(verifier: ticket::TicketVerifier) {
+fn utility_command<I>(mut args: I) -> Option<UtilityCommand>
+where
+    I: Iterator<Item = String>,
+{
+    let first = args.next()?;
+    if first == "--healthcheck" {
+        return Some(UtilityCommand::Healthcheck(
+            match (args.next(), args.next()) {
+                (Some(url), None) => Some(url),
+                _ => None,
+            },
+        ));
+    }
+    if let Some(url) = first.strip_prefix("--healthcheck=") {
+        return Some(UtilityCommand::Healthcheck(match args.next() {
+            None => Some(url.to_owned()),
+            Some(_) => None,
+        }));
+    }
+    if first == "--prepare-file" {
+        return Some(UtilityCommand::PrepareFile(
+            match (args.next(), args.next(), args.next(), args.next()) {
+                (Some(src), Some(dst), Some(mode), None) => {
+                    Some((PathBuf::from(src), PathBuf::from(dst), mode))
+                }
+                _ => None,
+            },
+        ));
+    }
+    None
+}
+
+fn parse_octal_mode(mode_str: &str) -> Option<u32> {
+    if !(3..=4).contains(&mode_str.len()) || !mode_str.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+        return None;
+    }
+    let mode = u32::from_str_radix(mode_str, 8).ok()?;
+    (mode <= 0o777).then_some(mode)
+}
+
+fn run_prepare_file(src: &Path, dst: &Path, mode_str: &str) -> bool {
+    let Some(mode) = parse_octal_mode(mode_str) else {
+        return false;
+    };
+    let Some(parent) = dst.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return false;
+    };
+    if dst.file_name().is_none() {
+        return false;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(dst)
+        && (meta.file_type().is_symlink() || meta.is_dir())
+    {
+        return false;
+    }
+    let Ok(source) = File::open(src) else {
+        return false;
+    };
+    let mut payload = Vec::new();
+    if source
+        .take(PREPARE_FILE_MAX_BYTES + 1)
+        .read_to_end(&mut payload)
+        .is_err()
+        || payload.len() as u64 > PREPARE_FILE_MAX_BYTES
+    {
+        payload.fill(0);
+        return false;
+    }
+    let tmp_path = parent.join(format!(".prepare-file.{}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&tmp_path);
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    }
+    let Ok(mut file) = options.open(&tmp_path) else {
+        payload.fill(0);
+        return false;
+    };
+    let write_result = file.write_all(&payload).and_then(|()| file.sync_all());
+    payload.fill(0);
+    if write_result.is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if file
+            .set_permissions(std::fs::Permissions::from_mode(mode))
+            .is_err()
+        {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return false;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    drop(file);
+    if std::fs::rename(&tmp_path, dst).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return false;
+    }
+    true
+}
+
+fn parse_loopback_healthcheck_url(url: &str) -> Option<(u16, &str)> {
+    let rest = url.strip_prefix("http://127.0.0.1:")?;
+    let (port_str, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let port: u16 = port_str.parse().ok()?;
+    if port == 0
+        || path.len() > HEALTHCHECK_MAX_PATH_BYTES
+        || !path.starts_with('/')
+        || path.bytes().any(|b| b <= 0x20 || b >= 0x7f || b == b'#')
+    {
+        return None;
+    }
+    Some((port, path))
+}
+
+fn run_healthcheck(url: &str) -> bool {
+    let Some((port, path)) = parse_loopback_healthcheck_url(url) else {
+        return false;
+    };
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, HEALTHCHECK_TIMEOUT) else {
+        return false;
+    };
+    if stream.set_read_timeout(Some(HEALTHCHECK_TIMEOUT)).is_err()
+        || stream.set_write_timeout(Some(HEALTHCHECK_TIMEOUT)).is_err()
+    {
+        return false;
+    }
+    let request = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    if stream.write_all(request.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; HEALTHCHECK_MAX_STATUS_LINE_BYTES];
+    let mut read_len = 0;
+    while read_len < buf.len() {
+        match stream.read(&mut buf[read_len..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                read_len += n;
+                if buf[..read_len].contains(&b'\n') {
+                    break;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    let line_end = buf[..read_len]
+        .iter()
+        .position(|&b| b == b'\n')
+        .unwrap_or(read_len);
+    let Ok(status_line) = std::str::from_utf8(&buf[..line_end]) else {
+        return false;
+    };
+    let mut parts = status_line.trim_end_matches('\r').split_ascii_whitespace();
+    let Some(version) = parts.next() else {
+        return false;
+    };
+    let Some(code) = parts.next() else {
+        return false;
+    };
+    matches!(version, "HTTP/1.1" | "HTTP/1.0") && matches!(code, "200" | "204")
+}
+
+fn spawn_trust_bundle_reload(
+    verifier: ticket::TicketVerifier,
+    monitoring: Arc<monitoring::RelayMonitoring>,
+) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(30));
         interval.tick().await;
         loop {
             interval.tick().await;
-            if let Err(error) = verifier.reload_trust_bundle() {
-                tracing::error!(%error, "Identity trust bundle reload rejected; retaining previous keys");
+            let result = verifier.reload_trust_bundle();
+            monitoring.record_identity_trust(result.is_ok());
+            if result.is_err() {
+                tracing::error!("Identity trust bundle reload rejected; retaining previous keys");
             }
         }
     });
-}
-
-async fn security_headers(request: Request<Body>, next: Next) -> Response {
-    let mut response = next.run(request).await;
-    let headers = response.headers_mut();
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'"),
-    );
-    headers.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    headers.insert(
-        header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
-    );
-    response
 }
 
 async fn health() -> &'static str {
     "ok"
 }
 
-async fn node_tunnel(
-    State(state): State<AppState>,
-    Path((node_id, runtime_id, route_id)): Path<(String, String, String)>,
-    OriginalUri(uri): OriginalUri,
-    headers: HeaderMap,
-    websocket: WebSocketUpgrade,
-) -> Result<Response, (StatusCode, String)> {
-    reject_browser_or_query(&headers, &uri)?;
-    let claims = state
-        .tickets
-        .verify(bearer_ticket(&headers)?, TicketPurpose::NodeTunnel)
-        .map_err(invalid_ticket)?;
-    if claims.node_id != node_id || claims.runtime_id != runtime_id || claims.route_id != route_id {
-        return Err(invalid_ticket("scope mismatch"));
-    }
-    consume_connection_proof(
-        &state,
-        &headers,
-        bearer_ticket(&headers)?,
-        &claims,
-        "GET",
-        uri.path(),
-    )
-    .await?;
-    consume_node_ticket(&state, &claims).await?;
-    let route = RouteScope::from(&claims);
-    let generation = uuid::Uuid::now_v7().to_string();
-    let (sender, outbound) = mpsc::channel::<RelayTunnelMessage>(256);
-    {
-        let mut nodes = state.nodes.lock().await;
-        if nodes.contains_key(&route) {
-            return Err(conflict("Relay route already has an active Node tunnel"));
-        }
-        nodes.insert(
-            route.clone(),
-            NodeConnection {
-                route: route.clone(),
-                generation: generation.clone(),
-                sender,
-            },
-        );
-    }
-    Ok(websocket
-        .max_message_size(MAX_RELAY_BODY_BYTES)
-        .max_frame_size(MAX_RELAY_BODY_BYTES)
-        .on_upgrade(move |socket| async move {
-            if let Err(error) = serve_node(state, route, generation, outbound, socket).await {
-                tracing::warn!(%error, "Relay Node tunnel closed with an error");
-            }
-        })
-        .into_response())
-}
-
-async fn consume_node_ticket(
-    state: &AppState,
-    claims: &ConnectionTicketClaims,
-) -> Result<(), (StatusCode, String)> {
-    let now = unix_seconds();
-    let mut consumed = state.consumed_node_tickets.lock().await;
-    consumed.retain(|_, expires_at| *expires_at > now);
-    if consumed.len() >= MAX_RECENT_NODE_TICKETS {
-        return Err(unavailable("Relay Node ticket replay cache is full"));
-    }
-    if consumed
-        .insert(claims.token_id.clone(), claims.expires_at)
-        .is_some()
-    {
-        return Err(invalid_ticket("Node tunnel ticket was already consumed"));
-    }
-    Ok(())
-}
-
-async fn serve_node(
-    state: AppState,
-    route: RouteScope,
-    generation: String,
-    mut outbound: mpsc::Receiver<RelayTunnelMessage>,
-    socket: WebSocket,
-) -> Result<()> {
-    let (mut sink, mut stream) = socket.split();
-    let writer = tokio::spawn(async move {
-        while let Some(message) = outbound.recv().await {
-            sink.send(Message::Text(serde_json::to_string(&message)?.into()))
-                .await?;
-        }
-        Result::<()>::Ok(())
-    });
-    while let Some(message) = stream.next().await {
-        match message? {
-            Message::Text(text) => match serde_json::from_str::<RelayTunnelMessage>(&text)? {
-                RelayTunnelMessage::HttpResponseStart {
-                    request_id,
-                    payload,
-                } => {
-                    if let Some(sender) =
-                        response_sender(&state, &request_id, &route, &generation).await?
-                    {
-                        let _ = sender.send(RelayHttpStreamFrame::Start { payload }).await;
-                    }
-                }
-                RelayTunnelMessage::HttpResponseChunk {
-                    request_id,
-                    sequence,
-                    payload,
-                } => {
-                    if let Some(sender) =
-                        response_sender(&state, &request_id, &route, &generation).await?
-                    {
-                        let _ = sender
-                            .send(RelayHttpStreamFrame::Chunk { sequence, payload })
-                            .await;
-                    }
-                }
-                RelayTunnelMessage::HttpResponseEnd { request_id } => {
-                    if let Some(request) =
-                        take_response_request(&state, &request_id, &route, &generation).await?
-                    {
-                        let _ = request.sender.send(RelayHttpStreamFrame::End).await;
-                    }
-                }
-                RelayTunnelMessage::HttpResponseError { request_id, reason } => {
-                    if let Some(request) =
-                        take_response_request(&state, &request_id, &route, &generation).await?
-                    {
-                        let _ = request
-                            .sender
-                            .send(RelayHttpStreamFrame::Error { reason })
-                            .await;
-                    }
-                }
-                RelayTunnelMessage::HttpRequest { .. } | RelayTunnelMessage::HttpCancel { .. } => {
-                    anyhow::bail!("Node sent a Relay message reserved for the server")
-                }
-            },
-            Message::Close(_) => break,
-            Message::Ping(payload) => sink_ping_not_available(payload),
-            _ => {}
-        }
-    }
-    let current_generation = state
-        .nodes
-        .lock()
-        .await
-        .get(&route)
-        .is_some_and(|connection| connection.generation == generation);
-    if current_generation {
-        state.nodes.lock().await.remove(&route);
-    }
-    let request_ids = state
-        .requests
-        .lock()
-        .await
-        .iter()
-        .filter(|(_, request)| request.route == route && request.generation == generation)
-        .map(|(request_id, _)| request_id.clone())
-        .collect::<Vec<_>>();
-    for request_id in request_ids {
-        state.requests.lock().await.remove(&request_id);
-    }
-    writer.abort();
-    Ok(())
-}
-
-async fn response_sender(
-    state: &AppState,
-    request_id: &str,
-    route: &RouteScope,
-    generation: &str,
-) -> Result<Option<mpsc::Sender<RelayHttpStreamFrame>>> {
-    let requests = state.requests.lock().await;
-    match requests.get(request_id) {
-        None => Ok(None),
-        Some(request) if &request.route == route && request.generation == generation => {
-            Ok(Some(request.sender.clone()))
-        }
-        Some(_) => anyhow::bail!("Node responded to a Relay request owned by another connection"),
-    }
-}
-
-async fn take_response_request(
-    state: &AppState,
-    request_id: &str,
-    route: &RouteScope,
-    generation: &str,
-) -> Result<Option<PendingRequest>> {
-    let mut requests = state.requests.lock().await;
-    match requests.get(request_id) {
-        None => Ok(None),
-        Some(request) if &request.route == route && request.generation == generation => {
-            Ok(requests.remove(request_id))
-        }
-        Some(_) => anyhow::bail!("Node responded to a Relay request owned by another connection"),
-    }
-}
-
-fn sink_ping_not_available(_payload: Bytes) {}
-
-async fn proxy_http(
-    State(state): State<AppState>,
-    Path((route_id, node_id, runtime_id)): Path<(String, String, String)>,
-    OriginalUri(uri): OriginalUri,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Result<Response, (StatusCode, String)> {
-    reject_browser_or_query(&headers, &uri)?;
-    let route = authorize_client(
-        &state,
-        &headers,
-        uri.path(),
-        &route_id,
-        &node_id,
-        &runtime_id,
-    )
-    .await?;
-    let node = node(&state, &route).await?;
-    let permit = state
-        .request_slots
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| too_many_requests("Relay request concurrency limit reached"))?;
-    let body_permit = state
-        .body_slots
-        .clone()
-        .try_acquire_many_owned(body.len().max(1) as u32)
-        .map_err(|_| too_many_requests("Relay in-flight body limit reached"))?;
-    let request_id = uuid::Uuid::now_v7().to_string();
-    let (sender, mut receiver) = mpsc::channel(64);
-    state.requests.lock().await.insert(
-        request_id.clone(),
-        PendingRequest {
-            route: node.route.clone(),
-            generation: node.generation.clone(),
-            sender,
-        },
-    );
-    if node
-        .sender
-        .send(RelayTunnelMessage::HttpRequest {
-            request_id: request_id.clone(),
-            runtime_id: praxis_protocol::RuntimeId(runtime_id),
-            payload: base64::engine::general_purpose::STANDARD.encode(body),
-        })
-        .await
-        .is_err()
-    {
-        state.requests.lock().await.remove(&request_id);
-        return Err(unavailable("Relay Node tunnel is unavailable"));
-    }
-    let first = match tokio::time::timeout(Duration::from_secs(35), receiver.recv()).await {
-        Ok(Some(response)) => response,
-        Ok(None) => return Err(unavailable("Relay Node tunnel closed")),
-        Err(_) => {
-            state.requests.lock().await.remove(&request_id);
-            let _ = node.sender.try_send(RelayTunnelMessage::HttpCancel {
-                request_id: request_id.clone(),
-            });
-            return Err(unavailable("Relay Runtime request timed out"));
-        }
-    };
-    if matches!(first, RelayHttpStreamFrame::Error { .. }) {
-        return Err(unavailable("Relay Runtime request failed"));
-    }
-    if !matches!(first, RelayHttpStreamFrame::Start { .. }) {
-        state.requests.lock().await.remove(&request_id);
-        let _ = node.sender.try_send(RelayTunnelMessage::HttpCancel {
-            request_id: request_id.clone(),
-        });
-        return Err(bad_gateway("Relay Node did not start an HTTP response"));
-    }
-
-    let stream = futures_util::stream::unfold(
-        HttpResponseStream {
-            first: Some(first),
-            receiver,
-            cancel: HttpCancelGuard {
-                request_id,
-                node,
-                _permit: permit,
-                _body_permit: body_permit,
-                armed: true,
-            },
-        },
-        |mut state| async move {
-            let frame = match state.first.take() {
-                Some(frame) => frame,
-                None => state.receiver.recv().await?,
-            };
-            if matches!(
-                frame,
-                RelayHttpStreamFrame::End | RelayHttpStreamFrame::Error { .. }
-            ) {
-                state.cancel.armed = false;
-            }
-            Some((stream_frame(frame), state))
-        },
-    );
-    Ok((
-        [(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/x-ndjson"),
-        )],
-        Body::from_stream(stream),
-    )
-        .into_response())
-}
-
-fn stream_frame(frame: RelayHttpStreamFrame) -> Result<Bytes, std::io::Error> {
-    let frame = match frame {
-        RelayHttpStreamFrame::Error { .. } => RelayHttpStreamFrame::Error {
-            reason: "relay_runtime_error".to_owned(),
-        },
-        frame => frame,
-    };
-    let mut encoded = serde_json::to_vec(&frame).map_err(std::io::Error::other)?;
-    encoded.push(b'\n');
-    Ok(Bytes::from(encoded))
-}
-
-async fn authorize_client(
-    state: &AppState,
-    headers: &HeaderMap,
-    target_path: &str,
-    route_id: &str,
-    node_id: &str,
-    runtime_id: &str,
-) -> Result<RouteScope, (StatusCode, String)> {
-    let ticket = bearer_ticket(headers)?;
-    let claims = state
-        .tickets
-        .verify(ticket, TicketPurpose::ClientProxy)
-        .map_err(invalid_ticket)?;
-    if claims.node_id != node_id || claims.route_id != route_id || claims.runtime_id != runtime_id {
-        return Err(invalid_ticket("scope mismatch"));
-    }
-    consume_connection_proof(state, headers, ticket, &claims, "POST", target_path).await?;
-    Ok(RouteScope::from(&claims))
-}
-
-async fn consume_connection_proof(
-    state: &AppState,
-    headers: &HeaderMap,
-    ticket: &str,
-    claims: &ConnectionTicketClaims,
-    method: &str,
-    target_path: &str,
-) -> Result<(), (StatusCode, String)> {
-    let target_uri = format!("{}{}", state.public_origin, target_path);
-    let verified = proof::verify(
-        connection_proof(headers)?,
-        ticket,
-        &claims.proof_key_thumbprint,
-        method,
-        &target_uri,
-        unix_seconds(),
-    )
-    .map_err(invalid_ticket)?;
-    let now = unix_seconds();
-    let mut consumed = state.consumed_connection_proofs.lock().await;
-    consumed.retain(|_, expires_at| *expires_at > now);
-    if consumed.len() >= MAX_RECENT_CONNECTION_PROOFS {
-        return Err(unavailable("Relay connection proof replay cache is full"));
-    }
-    if consumed
-        .insert(verified.replay_key, claims.expires_at)
-        .is_some()
-    {
-        return Err(invalid_ticket("Connection proof was already consumed"));
-    }
-    Ok(())
-}
-
-fn connection_proof(headers: &HeaderMap) -> Result<&str, (StatusCode, String)> {
-    let name = axum::http::HeaderName::from_static("dpop");
-    let mut values = headers.get_all(name).iter();
-    let value = values
-        .next()
-        .ok_or_else(|| invalid_ticket("missing DPoP header"))?;
-    if values.next().is_some() {
-        return Err(invalid_ticket("duplicate DPoP header"));
-    }
-    let value = value
-        .to_str()
-        .map_err(|_| invalid_ticket("DPoP header is not text"))?;
-    if value.is_empty() || value != value.trim() {
-        return Err(invalid_ticket("DPoP header is invalid"));
-    }
-    Ok(value)
-}
-
-fn bearer_ticket(headers: &HeaderMap) -> Result<&str, (StatusCode, String)> {
-    let mut values = headers.get_all(header::AUTHORIZATION).iter();
-    let value = values
-        .next()
-        .ok_or_else(|| invalid_ticket("missing Authorization header"))?;
-    if values.next().is_some() {
-        return Err(invalid_ticket("duplicate Authorization header"));
-    }
-    let value = value
-        .to_str()
-        .map_err(|_| invalid_ticket("Authorization header is not text"))?;
-    let ticket = value
-        .strip_prefix("Bearer ")
-        .filter(|ticket| {
-            !ticket.is_empty() && !ticket.bytes().any(|byte| byte.is_ascii_whitespace())
-        })
-        .ok_or_else(|| invalid_ticket("Bearer scheme is invalid"))?;
-    Ok(ticket)
-}
-
-async fn node(
-    state: &AppState,
-    route: &RouteScope,
-) -> Result<NodeConnection, (StatusCode, String)> {
-    state
-        .nodes
-        .lock()
-        .await
-        .get(route)
-        .cloned()
-        .ok_or_else(|| unavailable("Relay Node is offline"))
-}
-
-fn reject_browser_or_query(
-    headers: &HeaderMap,
-    uri: &axum::http::Uri,
-) -> Result<(), (StatusCode, String)> {
-    if headers.contains_key(header::ORIGIN) {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "Browser Origin is not allowed on the Relay data plane".to_owned(),
-        ));
-    }
-    if uri.query().is_some() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "Relay requests must not contain a query string".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
-fn invalid_ticket(_error: impl std::fmt::Display) -> (StatusCode, String) {
-    (
-        StatusCode::UNAUTHORIZED,
-        "Relay Connection Ticket is invalid".to_owned(),
-    )
-}
-
-fn normalize_public_origin(value: String) -> Result<String> {
-    let origin = value.trim().trim_end_matches('/').to_owned();
-    let secure_https = origin
-        .strip_prefix("https://")
-        .is_some_and(valid_origin_authority);
-    let local_http = origin
-        .strip_prefix("http://")
-        .is_some_and(loopback_origin_authority);
-    anyhow::ensure!(
-        (secure_https || local_http)
-            && !origin.contains('?')
-            && !origin.contains('#')
-            && !origin.bytes().any(|byte| byte.is_ascii_whitespace()),
-        "Relay public origin must be HTTPS or loopback HTTP and contain no path, query, or fragment"
-    );
-    Ok(origin)
-}
-
-fn valid_origin_authority(value: &str) -> bool {
-    !value.is_empty() && !value.contains('/') && !value.contains('@') && !value.starts_with(':')
-}
-
-fn loopback_origin_authority(value: &str) -> bool {
-    if value.contains('/') || value.contains('@') {
-        return false;
-    }
-    let (host, port) = if let Some(port) = value.strip_prefix("localhost:") {
-        ("localhost", Some(port))
-    } else if let Some(port) = value.strip_prefix("127.0.0.1:") {
-        ("127.0.0.1", Some(port))
-    } else if let Some(port) = value.strip_prefix("[::1]:") {
-        ("[::1]", Some(port))
-    } else {
-        (value, None)
-    };
-    matches!(host, "localhost" | "127.0.0.1" | "[::1]")
-        && port.is_none_or(|value| {
-            !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
-        })
-}
-
-fn unavailable(error: impl std::fmt::Display) -> (StatusCode, String) {
-    (StatusCode::SERVICE_UNAVAILABLE, error.to_string())
-}
-
-fn bad_gateway(error: impl std::fmt::Display) -> (StatusCode, String) {
-    (StatusCode::BAD_GATEWAY, error.to_string())
-}
-
-fn conflict(error: impl std::fmt::Display) -> (StatusCode, String) {
-    (StatusCode::CONFLICT, error.to_string())
-}
-
-fn too_many_requests(error: impl std::fmt::Display) -> (StatusCode, String) {
-    (StatusCode::TOO_MANY_REQUESTS, error.to_string())
-}
-
-fn unix_seconds() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod utility_tests {
+    use super::{
+        parse_loopback_healthcheck_url, parse_octal_mode, run_healthcheck, run_prepare_file,
+    };
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
 
     #[test]
-    fn bearer_ticket_requires_one_exact_bearer_header() {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            header::AUTHORIZATION,
-            HeaderValue::from_static("Bearer header.payload.signature"),
-        );
-        assert_eq!(bearer_ticket(&headers).unwrap(), "header.payload.signature");
-
-        headers.append(
-            header::AUTHORIZATION,
-            HeaderValue::from_static("Bearer second.ticket.value"),
-        );
-        assert!(bearer_ticket(&headers).is_err());
-
-        let mut wrong_scheme = HeaderMap::new();
-        wrong_scheme.insert(
-            header::AUTHORIZATION,
-            HeaderValue::from_static("Basic header.payload.signature"),
-        );
-        assert!(bearer_ticket(&wrong_scheme).is_err());
-    }
-
-    #[test]
-    fn relay_data_plane_rejects_browser_origins_and_query_strings() {
-        let clean = HeaderMap::new();
-        assert!(reject_browser_or_query(&clean, &"/v1/routes/route-a".parse().unwrap()).is_ok());
-        assert!(
-            reject_browser_or_query(&clean, &"/v1/routes/route-a?ticket=secret".parse().unwrap())
-                .is_err()
-        );
-
-        let mut browser = HeaderMap::new();
-        browser.insert(
-            header::ORIGIN,
-            HeaderValue::from_static("https://console.example.com"),
-        );
-        assert!(reject_browser_or_query(&browser, &"/v1/routes/route-a".parse().unwrap()).is_err());
-    }
-
-    #[test]
-    fn route_scope_keeps_tenant_user_and_authorization_revision() {
-        let claims = ConnectionTicketClaims {
-            token_id: "cti-a".to_owned(),
-            tenant_id: "tenant-a".to_owned(),
-            user_id: "user-a".to_owned(),
-            runtime_id: "runtime-a".to_owned(),
-            node_id: "node-a".to_owned(),
-            route_id: "route-a".to_owned(),
-            purpose: TicketPurpose::ClientProxy,
-            authorization_revision: "revision-a".to_owned(),
-            proof_key_thumbprint: base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .encode([0_u8; 32]),
-            expires_at: 1_800_000_060,
-        };
-        let scope = RouteScope::from(&claims);
-        assert_eq!(scope.tenant_id, "tenant-a");
-        assert_eq!(scope.user_id, "user-a");
-        assert_eq!(scope.authorization_revision, "revision-a");
-    }
-
-    #[test]
-    fn runtime_error_details_are_not_reflected_to_clients() {
-        let encoded = stream_frame(RelayHttpStreamFrame::Error {
-            reason: "provider token leaked in upstream error".to_owned(),
-        })
-        .unwrap();
-        let frame: RelayHttpStreamFrame = serde_json::from_slice(&encoded).unwrap();
+    fn parses_loopback_urls_only() {
         assert_eq!(
-            frame,
-            RelayHttpStreamFrame::Error {
-                reason: "relay_runtime_error".to_owned()
-            }
+            parse_loopback_healthcheck_url("http://127.0.0.1:31910/health"),
+            Some((31910, "/health"))
         );
+        assert_eq!(
+            parse_loopback_healthcheck_url("http://127.0.0.1:31910"),
+            Some((31910, "/"))
+        );
+        assert_eq!(
+            parse_loopback_healthcheck_url("http://localhost:31910/health"),
+            None
+        );
+        assert_eq!(
+            parse_loopback_healthcheck_url("https://127.0.0.1:31910/health"),
+            None
+        );
+        assert_eq!(
+            parse_loopback_healthcheck_url("http://127.0.0.1:0/health"),
+            None
+        );
+        assert_eq!(
+            parse_loopback_healthcheck_url("http://127.0.0.1:31910/health\r\nX: 1"),
+            None
+        );
+    }
+
+    #[test]
+    fn probes_loopback_http_status_codes() {
+        for (response, expected) in [
+            ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", true),
+            ("HTTP/1.1 204 No Content\r\n\r\n", true),
+            ("HTTP/1.1 503 Service Unavailable\r\n\r\n", false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            let port = listener.local_addr().expect("local addr").port();
+            let handle = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut req = [0u8; 256];
+                let _ = stream.read(&mut req);
+                stream.write_all(response.as_bytes()).expect("write");
+            });
+            let url = format!("http://127.0.0.1:{port}/health");
+            assert_eq!(run_healthcheck(&url), expected);
+            handle.join().expect("join");
+        }
+    }
+
+    #[test]
+    fn prepares_secret_file_with_exact_mode_and_overwrites_readonly_target() {
+        assert_eq!(parse_octal_mode("0400"), Some(0o400));
+        assert_eq!(parse_octal_mode("400"), Some(0o400));
+        assert_eq!(parse_octal_mode("4755"), None);
+        assert_eq!(parse_octal_mode("0800"), None);
+
+        let dir =
+            std::env::temp_dir().join(format!("praxis-relay-prepare-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let src = dir.join("source-token");
+        let dst = dir.join("monitoring-token");
+        std::fs::write(&src, b"token-v1\n").expect("write src");
+
+        assert!(run_prepare_file(&src, &dst, "0400"));
+        assert_eq!(std::fs::read(&dst).expect("read dst"), b"token-v1\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::symlink_metadata(&dst)
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o400);
+        }
+
+        std::fs::write(&src, b"token-v2\n").expect("write src v2");
+        assert!(run_prepare_file(&src, &dst, "0400"));
+        assert_eq!(std::fs::read(&dst).expect("read dst v2"), b"token-v2\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

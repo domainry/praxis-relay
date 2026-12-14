@@ -2,7 +2,7 @@
 name = "praxis-relay"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 license = "Apache-2.0"
 description = "Opaque encrypted Relay for Praxis coding Runtime HTTP and SSE traffic"
 repository = "https://github.com/domainry/praxis-relay"
@@ -15,11 +15,14 @@ clap = { version = "4", features = ["derive"] }
 ed25519-dalek = "3"
 futures-util = "0.3"
 libc = "0.2"
-praxis-protocol = { git = "https://github.com/domainry/praxis-protocol", version = "9.0.1", rev = "9f02ae9" }
+praxis-protocol = { git = "https://github.com/domainry/praxis-protocol", version = "9.6.0", rev = "874992798d82fd13dc0118d3aff0501ae3a2c965" }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.10"
+subtle = "2.6.1"
+time = { version = "0.3", features = ["formatting"] }
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = "0.3"
 uuid = { version = "=1.26.1", features = ["v7"] }
+zeroize = "1"
