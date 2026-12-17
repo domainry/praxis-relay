@@ -1,6 +1,7 @@
 mod http_utils;
 mod monitoring;
 mod monitoring_http;
+mod otlp_trace;
 mod proof;
 mod proxy;
 mod secure_file;
@@ -117,6 +118,10 @@ async fn run_server() -> Result<()> {
         )
         .layer(DefaultBodyLimit::max(MAX_RELAY_BODY_BYTES))
         .layer(middleware::from_fn(http_utils::security_headers))
+        .layer(middleware::from_fn_with_state(
+            otlp_trace::OtlpTracer::from_env("praxis-relay"),
+            otlp_trace::trace_middleware,
+        ))
         .with_state(state);
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
     tracing::info!(address = %args.listen, "Praxis Relay started");
