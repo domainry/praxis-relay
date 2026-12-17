@@ -161,8 +161,8 @@ mod tests {
             "relay.tunnel.closed",
             None,
             &[
-                ("error_code", json!("连接已断开")),
-                ("stage", json!("handshake 失败")),
+                ("error_code", json!("\u{4e2d}\u{6587}\u{9519}\u{8bef}")),
+                ("stage", json!("handshake \u{5931}\u{8d25}")),
             ],
         );
         assert!(line.is_ascii(), "log line must be pure ASCII: {line}");
