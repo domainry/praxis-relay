@@ -17,7 +17,9 @@ pub(crate) const MAX_IN_FLIGHT_BODY_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_ACTIVE_NODE_TUNNELS: usize = 16_384;
 pub(crate) const MAX_RECENT_NODE_TICKETS: usize = 65_536;
 pub(crate) const MAX_RECENT_CONNECTION_PROOFS: usize = 131_072;
-pub(crate) const RESPONSE_CHANNEL_CAPACITY: usize = 16;
+// Small upstream chunks can arrive in bursts before the HTTP writer is scheduled.
+// The shared byte semaphore still limits all buffered response payloads.
+pub(crate) const RESPONSE_CHANNEL_CAPACITY: usize = 128;
 pub(crate) const MAX_MONITORING_TOKEN_BYTES: usize = 4 * 1024;
 
 #[derive(Clone)]

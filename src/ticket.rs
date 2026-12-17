@@ -156,6 +156,10 @@ impl TicketVerifier {
                 && valid_identifier(&payload.node_id, 128)
                 && valid_identifier(&payload.route_id, 128)
                 && valid_identifier(&payload.authorization_revision, 256)
+                && payload
+                    .execution_profile
+                    .as_deref()
+                    .is_none_or(|value| valid_identifier(value, 128))
                 && crate::proof::valid_thumbprint(&payload.confirmation.thumbprint),
             "Connection Ticket claims are invalid"
         );
@@ -223,6 +227,8 @@ struct TicketPayload {
     tenant_id: String,
     user_id: String,
     runtime_id: String,
+    #[serde(default)]
+    execution_profile: Option<String>,
     node_id: String,
     route_id: String,
     purpose: String,

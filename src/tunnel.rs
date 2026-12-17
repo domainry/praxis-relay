@@ -280,3 +280,53 @@ fn relay_frame_bytes(frame: &RelayHttpStreamFrame) -> usize {
 }
 
 fn sink_ping_not_available(_payload: Bytes) {}
+
+#[cfg(test)]
+mod burst_tests {
+    use super::*;
+    use crate::state::RESPONSE_CHANNEL_CAPACITY;
+    use std::sync::Arc;
+    use tokio::sync::Semaphore;
+
+    #[test]
+    fn fragmented_history_can_queue_its_end_before_the_http_consumer_runs() {
+        let (sender, mut receiver) = mpsc::channel(RESPONSE_CHANNEL_CAPACITY);
+        let budget = Arc::new(Semaphore::new(512 * 1024));
+        let push = |frame: RelayHttpStreamFrame| {
+            let bytes = relay_frame_bytes(&frame) as u32;
+            let permit = budget.clone().try_acquire_many_owned(bytes).unwrap();
+            assert!(
+                sender
+                    .try_send(BufferedFrame {
+                        frame,
+                        _body_permit: permit
+                    })
+                    .is_ok()
+            );
+        };
+        push(RelayHttpStreamFrame::Start {
+            payload: "head".into(),
+        });
+        for sequence in 0..80 {
+            push(RelayHttpStreamFrame::Chunk {
+                sequence,
+                payload: "x".repeat(4096),
+            });
+        }
+        push(RelayHttpStreamFrame::End);
+        assert!(budget.available_permits() < 512 * 1024);
+        assert!(matches!(
+            receiver.try_recv().unwrap().frame,
+            RelayHttpStreamFrame::Start { .. }
+        ));
+        for expected in 0..80 {
+            assert!(matches!(receiver.try_recv().unwrap().frame,
+                RelayHttpStreamFrame::Chunk { sequence, .. } if sequence == expected));
+        }
+        assert!(matches!(
+            receiver.try_recv().unwrap().frame,
+            RelayHttpStreamFrame::End
+        ));
+        assert_eq!(budget.available_permits(), 512 * 1024);
+    }
+}
