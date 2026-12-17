@@ -1,3 +1,4 @@
+mod bizlog;
 mod http_utils;
 mod monitoring;
 mod monitoring_http;

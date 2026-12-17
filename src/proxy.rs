@@ -1,3 +1,4 @@
+use crate::bizlog::{log_biz_event, trace_id_from_headers};
 use crate::http_utils::{
     bad_gateway, bearer_ticket, consume_connection_proof, invalid_ticket, reject_browser_or_query,
     too_many_requests, unavailable,
@@ -25,6 +26,7 @@ pub(crate) async fn proxy_http(
     body: Body,
 ) -> Result<Response, (StatusCode, String)> {
     reject_browser_or_query(&headers, &uri)?;
+    let trace_id = trace_id_from_headers(&headers);
     let route = authorize_client(
         &state,
         &headers,
@@ -40,6 +42,20 @@ pub(crate) async fn proxy_http(
             state
                 .monitoring()
                 .record_operation(monitoring::Operation::Forward, false);
+            log_biz_event(
+                "WARN",
+                "praxis-relay",
+                "relay.proxy.route_unavailable",
+                trace_id.as_deref(),
+                &[
+                    ("node_id", serde_json::json!(route.node_id)),
+                    ("runtime_id", serde_json::json!(route.runtime_id)),
+                    ("route_id", serde_json::json!(route.route_id)),
+                    ("http_status", serde_json::json!(error.0.as_u16())),
+                    ("error_code", serde_json::json!(error.1)),
+                    ("retryable", serde_json::json!(true)),
+                ],
+            );
             return Err(error);
         }
     };
@@ -52,6 +68,19 @@ pub(crate) async fn proxy_http(
             state
                 .monitoring()
                 .record_operation(monitoring::Operation::Forward, false);
+            log_biz_event(
+                "WARN",
+                "praxis-relay",
+                "relay.proxy.backpressure",
+                trace_id.as_deref(),
+                &[
+                    ("node_id", serde_json::json!(route.node_id)),
+                    ("runtime_id", serde_json::json!(route.runtime_id)),
+                    ("route_id", serde_json::json!(route.route_id)),
+                    ("reason", serde_json::json!("request_concurrency_limit")),
+                    ("retryable", serde_json::json!(true)),
+                ],
+            );
             return Err(too_many_requests("Relay request concurrency limit reached"));
         }
     };
@@ -70,6 +99,19 @@ pub(crate) async fn proxy_http(
             state
                 .monitoring()
                 .record_operation(monitoring::Operation::Forward, false);
+            log_biz_event(
+                "WARN",
+                "praxis-relay",
+                "relay.proxy.backpressure",
+                trace_id.as_deref(),
+                &[
+                    ("node_id", serde_json::json!(route.node_id)),
+                    ("runtime_id", serde_json::json!(route.runtime_id)),
+                    ("route_id", serde_json::json!(route.route_id)),
+                    ("reason", serde_json::json!("in_flight_body_limit")),
+                    ("retryable", serde_json::json!(true)),
+                ],
+            );
             return Err(too_many_requests("Relay in-flight body limit reached"));
         }
     };

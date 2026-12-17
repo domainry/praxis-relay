@@ -1,3 +1,4 @@
+use crate::bizlog::{log_biz_event, trace_id_from_headers};
 use crate::http_utils::{
     bearer_ticket, conflict, consume_connection_proof, invalid_ticket, reject_browser_or_query,
     unavailable, unix_seconds,
@@ -26,6 +27,7 @@ pub(crate) async fn node_tunnel(
     websocket: WebSocketUpgrade,
 ) -> Result<Response, (StatusCode, String)> {
     reject_browser_or_query(&headers, &uri)?;
+    let trace_id = trace_id_from_headers(&headers);
     let admission: Result<ConnectionTicketClaims, (StatusCode, String)> = async {
         let ticket = bearer_ticket(&headers)?;
         let claims = state
@@ -46,7 +48,26 @@ pub(crate) async fn node_tunnel(
     state
         .monitoring()
         .record_operation(monitoring::Operation::TicketValidation, admission.is_ok());
-    let claims = admission?;
+    let claims = match admission {
+        Ok(claims) => claims,
+        Err((status, reason)) => {
+            log_biz_event(
+                "WARN",
+                "praxis-relay",
+                "relay.tunnel.rejected",
+                trace_id.as_deref(),
+                &[
+                    ("node_id", serde_json::json!(node_id)),
+                    ("runtime_id", serde_json::json!(runtime_id)),
+                    ("route_id", serde_json::json!(route_id)),
+                    ("stage", serde_json::json!("admission")),
+                    ("http_status", serde_json::json!(status.as_u16())),
+                    ("error_code", serde_json::json!(reason)),
+                ],
+            );
+            return Err((status, reason));
+        }
+    };
     let route = RouteScope::from(&claims);
     let generation = uuid::Uuid::now_v7().to_string();
     let (sender, outbound) = mpsc::channel::<RelayTunnelMessage>(256);
@@ -56,12 +77,38 @@ pub(crate) async fn node_tunnel(
             state
                 .monitoring()
                 .record_operation(monitoring::Operation::Tunnel, false);
+            log_biz_event(
+                "WARN",
+                "praxis-relay",
+                "relay.tunnel.rejected",
+                trace_id.as_deref(),
+                &[
+                    ("node_id", serde_json::json!(route.node_id)),
+                    ("runtime_id", serde_json::json!(route.runtime_id)),
+                    ("route_id", serde_json::json!(route.route_id)),
+                    ("stage", serde_json::json!("capacity")),
+                    ("error_code", serde_json::json!("relay_tunnel_capacity_exhausted")),
+                ],
+            );
             return Err(unavailable("relay_tunnel_capacity_exhausted"));
         }
         if nodes.contains_key(&route) {
             state
                 .monitoring()
                 .record_operation(monitoring::Operation::Tunnel, false);
+            log_biz_event(
+                "WARN",
+                "praxis-relay",
+                "relay.tunnel.rejected",
+                trace_id.as_deref(),
+                &[
+                    ("node_id", serde_json::json!(route.node_id)),
+                    ("runtime_id", serde_json::json!(route.runtime_id)),
+                    ("route_id", serde_json::json!(route.route_id)),
+                    ("stage", serde_json::json!("route_conflict")),
+                    ("error_code", serde_json::json!("route_already_active")),
+                ],
+            );
             return Err(conflict("Relay route already has an active Node tunnel"));
         }
         nodes.insert(
@@ -77,12 +124,59 @@ pub(crate) async fn node_tunnel(
         .max_message_size(MAX_TUNNEL_MESSAGE_BYTES)
         .max_frame_size(MAX_TUNNEL_MESSAGE_BYTES)
         .on_upgrade(move |socket| async move {
+            let started = std::time::Instant::now();
+            log_biz_event(
+                "INFO",
+                "praxis-relay",
+                "relay.tunnel.connected",
+                trace_id.as_deref(),
+                &[
+                    ("node_id", serde_json::json!(route.node_id)),
+                    ("runtime_id", serde_json::json!(route.runtime_id)),
+                    ("route_id", serde_json::json!(route.route_id)),
+                    ("generation", serde_json::json!(generation)),
+                ],
+            );
+            let log_route = route.clone();
+            let log_generation = generation.clone();
             let result = serve_node(state.clone(), route, generation, outbound, socket).await;
             state
                 .monitoring()
                 .record_operation(monitoring::Operation::Tunnel, result.is_ok());
-            if result.is_err() {
-                tracing::warn!("Relay Node tunnel closed with an error");
+            match &result {
+                Ok(()) => {
+                    log_biz_event(
+                        "INFO",
+                        "praxis-relay",
+                        "relay.tunnel.closed",
+                        trace_id.as_deref(),
+                        &[
+                            ("node_id", serde_json::json!(log_route.node_id)),
+                            ("runtime_id", serde_json::json!(log_route.runtime_id)),
+                            ("route_id", serde_json::json!(log_route.route_id)),
+                            ("generation", serde_json::json!(log_generation)),
+                            ("duration_ms", serde_json::json!(started.elapsed().as_millis() as u64)),
+                        ],
+                    );
+                }
+                Err(err) => {
+                    log_biz_event(
+                        "WARN",
+                        "praxis-relay",
+                        "relay.tunnel.closed",
+                        trace_id.as_deref(),
+                        &[
+                            ("node_id", serde_json::json!(log_route.node_id)),
+                            ("runtime_id", serde_json::json!(log_route.runtime_id)),
+                            ("route_id", serde_json::json!(log_route.route_id)),
+                            ("generation", serde_json::json!(log_generation)),
+                            ("duration_ms", serde_json::json!(started.elapsed().as_millis() as u64)),
+                            ("error_code", serde_json::json!(err.to_string())),
+                            ("retryable", serde_json::json!(true)),
+                        ],
+                    );
+                    tracing::warn!("Relay Node tunnel closed with an error");
+                }
             }
         })
         .into_response())
